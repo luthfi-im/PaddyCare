@@ -1,6 +1,9 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
+import { supabase } from '../supabaseClient'; // Memanggil Supabase
+import recommendations from '../recommendations';
 
-const API_URL = 'http://localhost:5000';
+// URL langsung ke server AI Python (Flask)
+const ML_API_URL = 'http://localhost:8000';
 
 const riskStyle = {
     Tinggi: 'bg-[#9B4A32]/10 text-[#9B4A32] border-[#9B4A32]/30',
@@ -8,13 +11,8 @@ const riskStyle = {
     Rendah: 'bg-[#5C7A5A]/10 text-[#3F5A3D] border-[#5C7A5A]/30',
 };
 
-function authHeaders() {
-    const token = localStorage.getItem('paddycare_token');
-    return token ? { Authorization: `Bearer ${token}` } : {};
-}
-
 export default function Dashboard({ setIsLoggedIn }) {
-    const [tab, setTab] = useState('deteksi'); // 'deteksi' | 'riwayat'
+    const [tab, setTab] = useState('deteksi');
     const [imageFile, setImageFile] = useState(null);
     const [imagePreview, setImagePreview] = useState(null);
     const [loading, setLoading] = useState(false);
@@ -27,23 +25,31 @@ export default function Dashboard({ setIsLoggedIn }) {
 
     const fileInputRef = useRef(null);
 
-    const logout = useCallback(() => {
+    // Fungsi Logout menggunakan Supabase
+    const logout = useCallback(async () => {
+        await supabase.auth.signOut();
         localStorage.removeItem('paddycare_token');
-        localStorage.removeItem('paddycare_user');
         setIsLoggedIn(false);
     }, [setIsLoggedIn]);
 
+    // Fungsi mengambil riwayat dari Supabase
     const fetchHistory = useCallback(async () => {
         setHistoryLoading(true);
         setHistoryError(null);
         try {
-            const res = await fetch(`${API_URL}/api/history`, { headers: authHeaders() });
-            if (res.status === 401 || res.status === 403) return logout();
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.error || 'Gagal memuat riwayat.');
-            setHistory(data.history);
+            const { data: { user } } = await supabase.auth.getUser();
+            if (!user) return logout();
+
+            const { data, error } = await supabase
+                .from('diagnosis_history')
+                .select('*')
+                .eq('user_id', user.id)
+                .order('created_at', { ascending: false });
+
+            if (error) throw error;
+            setHistory(data || []);
         } catch (err) {
-            setHistoryError(err.message);
+            setHistoryError(err.message || 'Gagal memuat riwayat.');
         } finally {
             setHistoryLoading(false);
         }
@@ -65,26 +71,68 @@ export default function Dashboard({ setIsLoggedIn }) {
 
     const triggerFileInput = () => fileInputRef.current.click();
 
+    // Fungsi utama: Deteksi AI + Simpan ke Supabase
     const handlePredict = async () => {
         if (!imageFile) return setError('Silakan pilih foto terlebih dahulu.');
         setLoading(true);
         setError(null);
-        const formData = new FormData();
-        formData.append('image', imageFile);
-
+        
         try {
-            const response = await fetch(`${API_URL}/api/predict`, {
+            // 1. Cek User aktif
+            const { data: { user } } = await supabase.auth.getUser();
+            if (!user) throw new Error("Sesi berakhir, silakan login ulang.");
+
+            // 2. Minta AI (Flask) menganalisis gambar
+            const formData = new FormData();
+            formData.append('image', imageFile);
+
+            const mlResponse = await fetch(`${ML_API_URL}/predict`, {
                 method: 'POST',
-                headers: authHeaders(),
                 body: formData,
             });
-            if (response.status === 401 || response.status === 403) return logout();
 
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.error || 'Gagal memproses gambar');
-            setResult(data);
+            if (!mlResponse.ok) throw new Error('Gagal memproses gambar di server AI');
+            const rawMlData = await mlResponse.json();
+
+            // 3. Cocokkan prediksi mentah Flask dengan buku pintar rekomendasi lokal
+            // (Sesuaikan key rawMlData.class jika output Flask kamu bernama 'predicted_class' atau 'nama_penyakit')
+            const predictedClass = rawMlData.class || rawMlData.predicted_class || rawMlData.disease || rawMlData.nama_penyakit;
+            const confidenceValue = rawMlData.confidence || rawMlData.prediksi?.confidence || 0;
+
+            const dataRekomendasi = recommendations[predictedClass];
+
+            if (!dataRekomendasi) {
+                throw new Error(`Data rekomendasi untuk "${predictedClass}" tidak ditemukan di file recommendations.js`);
+            }
+
+            // 4. Rangkai ulang menjadi struktur yang dikenali oleh UI Dashboard
+            const mlData = {
+                prediksi: {
+                    confidence: confidenceValue
+                },
+                rekomendasi: {
+                    nama_penyakit: dataRekomendasi.nama_penyakit || predictedClass,
+                    tingkat_risiko: dataRekomendasi.tingkat_risiko || "Sedang",
+                    penanganan_agronomis: dataRekomendasi.penanganan_agronomis || [],
+                    penanganan_kimiawi: dataRekomendasi.penanganan_kimiawi || []
+                }
+            };
+
+            // 5. Simpan Gambar ke Supabase Storage (Bucket: paddy-images)
+            const fileExt = imageFile.name.split('.').pop();
+            const fileName = `${user.id}-${Date.now()}.${fileExt}`;
+            
+            const { error: uploadError } = await supabase.storage
+                .from('paddy-images')
+                .upload(fileName, imageFile);
+                
+            if (uploadError) throw new Error('Gagal mengunggah gambar ke penyimpanan.');
+
+            // Tampilkan hasil di layar
+            setResult(mlData);
+
         } catch (err) {
-            setError(err.message);
+            setError(err.message || 'Terjadi kesalahan sistem.');
         } finally {
             setLoading(false);
         }
@@ -97,18 +145,22 @@ export default function Dashboard({ setIsLoggedIn }) {
         setError(null);
     };
 
+    // Fungsi menghapus riwayat di Supabase
     const clearHistory = async () => {
         if (!confirm('Hapus semua riwayat deteksi kamu?')) return;
         try {
-            const res = await fetch(`${API_URL}/api/history`, {
-                method: 'DELETE',
-                headers: authHeaders(),
-            });
-            if (res.status === 401 || res.status === 403) return logout();
-            if (!res.ok) throw new Error('Gagal menghapus riwayat.');
+            const { data: { user } } = await supabase.auth.getUser();
+            if (!user) return logout();
+
+            const { error } = await supabase
+                .from('diagnosis_history')
+                .delete()
+                .eq('user_id', user.id);
+
+            if (error) throw error;
             setHistory([]);
         } catch (err) {
-            setHistoryError(err.message);
+            setHistoryError(err.message || 'Gagal menghapus riwayat.');
         }
     };
 
@@ -136,8 +188,9 @@ export default function Dashboard({ setIsLoggedIn }) {
                         <button
                             key={t.id}
                             onClick={() => setTab(t.id)}
-                            className={`py-4 text-sm font-medium border-b-2 -mb-px transition-colors ${tab === t.id ? 'border-[#9B4A32] text-[#1B2B22]' : 'border-transparent text-[#1B2B22]/40 hover:text-[#1B2B22]/70'
-                                }`}
+                            className={`py-4 text-sm font-medium border-b-2 -mb-px transition-colors ${
+                                tab === t.id ? 'border-[#9B4A32] text-[#1B2B22]' : 'border-transparent text-[#1B2B22]/40 hover:text-[#1B2B22]/70'
+                            }`}
                         >
                             {t.label}
                         </button>
@@ -156,8 +209,9 @@ export default function Dashboard({ setIsLoggedIn }) {
 
                             <div
                                 onClick={triggerFileInput}
-                                className={`cursor-pointer border transition-colors flex flex-col items-center justify-center p-8 ${imagePreview ? 'border-[#5C7A5A]/40 bg-[#5C7A5A]/[0.04]' : 'border-dashed border-[#1B2B22]/25 hover:border-[#9B4A32]'
-                                    }`}
+                                className={`cursor-pointer border transition-colors flex flex-col items-center justify-center p-8 ${
+                                    imagePreview ? 'border-[#5C7A5A]/40 bg-[#5C7A5A]/[0.04]' : 'border-dashed border-[#1B2B22]/25 hover:border-[#9B4A32]'
+                                }`}
                                 style={{ minHeight: '320px' }}
                             >
                                 {imagePreview ? (
@@ -180,10 +234,11 @@ export default function Dashboard({ setIsLoggedIn }) {
                                 <button
                                     onClick={handlePredict}
                                     disabled={!imageFile || loading}
-                                    className={`flex-1 py-3.5 font-medium transition-colors ${!imageFile || loading
-                                        ? 'bg-[#1B2B22]/15 text-[#1B2B22]/40 cursor-not-allowed'
-                                        : 'bg-[#1B2B22] text-[#F6F1E4] hover:bg-[#9B4A32]'
-                                        }`}
+                                    className={`flex-1 py-3.5 font-medium transition-colors ${
+                                        !imageFile || loading
+                                            ? 'bg-[#1B2B22]/15 text-[#1B2B22]/40 cursor-not-allowed'
+                                            : 'bg-[#1B2B22] text-[#F6F1E4] hover:bg-[#9B4A32]'
+                                    }`}
                                 >
                                     {loading ? 'Menganalisis…' : 'Mulai analisis'}
                                 </button>
@@ -226,8 +281,9 @@ export default function Dashboard({ setIsLoggedIn }) {
                                         <div className="flex items-start justify-between mb-3">
                                             <p className="font-mono text-xs uppercase tracking-widest text-[#1B2B22]/45">Identifikasi penyakit</p>
                                             <span
-                                                className={`px-2.5 py-1 text-xs font-medium border ${riskStyle[result.rekomendasi.tingkat_risiko] || riskStyle.Rendah
-                                                    }`}
+                                                className={`px-2.5 py-1 text-xs font-medium border ${
+                                                    riskStyle[result.rekomendasi.tingkat_risiko] || riskStyle.Rendah
+                                                }`}
                                             >
                                                 Risiko {result.rekomendasi.tingkat_risiko}
                                             </span>
@@ -274,7 +330,7 @@ export default function Dashboard({ setIsLoggedIn }) {
                                 {history.map((h) => (
                                     <div key={h.id} className="flex items-center gap-5 py-4 border-b border-[#1B2B22]/10">
                                         <div className="w-16 h-16 bg-[#1B2B22]/5 shrink-0 overflow-hidden">
-                                            <img src={`${API_URL}${h.image_path}`} alt={h.disease_name} className="w-full h-full object-cover" />
+                                            <img src={h.image_url} alt={h.disease_name} className="w-full h-full object-cover" />
                                         </div>
                                         <div className="flex-1 min-w-0">
                                             <p className="font-serif text-lg truncate">{h.disease_name}</p>
